@@ -4,8 +4,9 @@
  * /model → "auto":
  * - candidates = paid reasoning chat models with valid credentials, excluding
  *   free models, training models (`contributor`) and retired generations
- *   (`gemini-2.5-*`);
- * - capacity tiers built at runtime (output cost as a proxy);
+ *   (`gemini-2.5-*`); models pinned in the config are always candidates;
+ * - capacity tiers built at runtime (output cost as a proxy), overridable per
+ *   tier by `~/.pi/agent/auto-route.json` for gateways that publish no prices;
  * - per-turn price refinement: within the chosen tier's capacity floor, the
  *   cheapest model FOR THIS TURN wins (context tokens x input price, price
  *   tiers at large contexts included) — never a less capable model;
@@ -328,10 +329,56 @@ export function sanitizeContextMessages(
 	return changed ? out : undefined;
 }
 
+// Optional explicit tiers
+//
+// A gateway that publishes no pricing (enMaaS, most internal gateways) reports
+// cost 0 for every model, so neither the price ranking nor the free filter can
+// order it. `~/.pi/agent/auto-route.json` pins one model per tier instead:
+//   { "tiers": { "frontier": { "provider": "enmaas-live", "model": "gpt-6.1-sol" } } }
+// Unset tiers keep the price ranking. Read per call, no /reload needed.
+
+const ROUTER_CONFIG_FILE = join(agentDir(), "auto-route.json");
+
+interface TierConfig {
+	provider: string;
+	model: string;
+}
+
+interface RouterConfig {
+	tiers?: Partial<Record<TierName, TierConfig>>;
+}
+
+function loadRouterConfig(): RouterConfig {
+	try {
+		const raw = JSON.parse(readFileSync(ROUTER_CONFIG_FILE, "utf8")) as RouterConfig;
+		return raw && typeof raw === "object" ? raw : {};
+	} catch {
+		return {};
+	}
+}
+
+/** The pinned model, when it exists AND has credentials. */
+function pinnedModel(ctx: ExtensionContext, tier: TierName): Model<Api> | undefined {
+	const pin = loadRouterConfig().tiers?.[tier];
+	if (!pin?.provider || !pin.model) return undefined;
+	const model = ctx.modelRegistry.find(pin.provider, pin.model);
+	if (!model) return undefined;
+	const available = ctx.modelRegistry.getAvailable().some((m) => modelKey(m) === modelKey(model));
+	return available ? model : undefined;
+}
+
 // Dynamic catalog
 
 function candidateModels(ctx: ExtensionContext): Model<Api>[] {
+	const pinned = new Set(
+		(["frontier", "strong", "standard", "eco"] as const)
+			.map((t) => pinnedModel(ctx, t))
+			.filter((m) => m !== undefined)
+			.map((m) => modelKey(m)),
+	);
 	return ctx.modelRegistry.getAvailable().filter((m) => {
+		// A pinned model is kept whatever its pricing and name say.
+		if (pinned.has(modelKey(m))) return true;
 		if (permanentDenylist.has(modelKey(m))) return false;
 		if (EXCLUDED_MODEL_RE.test(m.id) || EXCLUDED_MODEL_RE.test(m.name)) return false;
 		// A model is free only when its pricing says so; missing pricing means
@@ -369,12 +416,18 @@ function buildTiers(ctx: ExtensionContext, avoid: string[] = []) {
 	});
 	const at = (frac: number): Model<Api> =>
 		sorted[Math.min(sorted.length - 1, Math.floor(frac * sorted.length))];
-	return {
+	const tiers: Record<TierName, Model<Api>> = {
 		frontier: at(0),
 		strong: at(0.33),
 		standard: at(0.66),
 		eco: sorted[sorted.length - 1],
-	} as const;
+	};
+	// Explicit pins win over the price ranking.
+	for (const name of ["frontier", "strong", "standard", "eco"] as const) {
+		const pin = pinnedModel(ctx, name);
+		if (pin) tiers[name] = pin;
+	}
+	return tiers;
 }
 
 // Per-turn cost refinement
