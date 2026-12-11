@@ -555,6 +555,136 @@ test("continuation after a successful edit/write switches to eco (capped at medi
 	assert.equal(r2.state, undefined, "already on eco at medium: no new state entry");
 });
 
+test("continuation after three consecutive tool failures escalates one tier and beats the post-edit downgrade", async () => {
+	const { vm } = loadRouter();
+	const models: any[] = ["frontier", "strong", "standard", "eco"].map((name, i) => ({
+		provider: "acme",
+		id: `${name}-1`,
+		name: `${name} 1`,
+		reasoning: true,
+		cost: { input: 0.1, output: [40, 20, 10, 1][i] },
+		contextWindow: 200000,
+	}));
+	const ctx = makeCtx(models);
+	const prevState = { modelId: "eco-1", providerId: "acme", thinking: "low", avoid: [], source: "local" };
+	const r = await vm.route(
+		{
+			reason: "continuation",
+			thinkingLevel: "xhigh",
+			messages: [
+				{ role: "user", content: "fix the failing build" },
+				{ role: "toolResult", toolName: "edit", isError: false, content: [] },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+			],
+			state: prevState,
+		},
+		ctx,
+	);
+	assert.equal(r.model.id, "standard-1", "three failures escalate eco → standard, not down to eco");
+	assert.equal(r.thinkingLevel, "medium", "escalation raises thinking one step");
+	assert.equal(r.state.source, "stuck", "the status line reports why the model changed");
+	assert.equal(r.state.escalations, 1);
+	assert.deepEqual(r.state.avoid, []);
+});
+
+test("two failures do not escalate, and a turn spends at most one escalation", async () => {
+	const { vm } = loadRouter();
+	const models: any[] = ["frontier", "strong", "standard", "eco"].map((name, i) => ({
+		provider: "acme",
+		id: `${name}-1`,
+		name: `${name} 1`,
+		reasoning: true,
+		cost: { input: 0.1, output: [40, 20, 10, 1][i] },
+		contextWindow: 200000,
+	}));
+	const ctx = makeCtx(models);
+	const failures = [
+		{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+		{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+	];
+	const below = await vm.route(
+		{
+			reason: "continuation",
+			thinkingLevel: "xhigh",
+			messages: [{ role: "user", content: "fix it" }, ...failures],
+			state: { modelId: "eco-1", providerId: "acme", thinking: "low", avoid: [], source: "local" },
+		},
+		ctx,
+	);
+	assert.equal(below.model.id, "eco-1", "two failures keep the current model");
+
+	const spent = await vm.route(
+		{
+			reason: "continuation",
+			thinkingLevel: "xhigh",
+			messages: [
+				{ role: "user", content: "fix it" },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+				{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+			],
+			state: {
+				modelId: "standard-1",
+				providerId: "acme",
+				thinking: "medium",
+				avoid: [],
+				source: "stuck",
+				escalations: 1,
+			},
+		},
+		ctx,
+	);
+	assert.equal(spent.model.id, "standard-1", "a turn that already escalated must not climb further");
+	assert.equal(spent.state, undefined, "unchanged state stays undefined");
+});
+
+test("escalation stops at the top tier and skips avoided models", async () => {
+	const { vm } = loadRouter();
+	const models: any[] = ["frontier", "strong", "standard", "eco"].map((name, i) => ({
+		provider: "acme",
+		id: `${name}-1`,
+		name: `${name} 1`,
+		reasoning: true,
+		cost: { input: 0.1, output: [40, 20, 10, 1][i] },
+		contextWindow: 200000,
+	}));
+	const ctx = makeCtx(models);
+	const stuck = [
+		{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+		{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+		{ role: "toolResult", toolName: "bash", isError: true, content: [] },
+	];
+	const top = await vm.route(
+		{
+			reason: "continuation",
+			thinkingLevel: "xhigh",
+			messages: [{ role: "user", content: "fix it" }, ...stuck],
+			state: { modelId: "frontier-1", providerId: "acme", thinking: "high", avoid: [], source: "local" },
+		},
+		ctx,
+	);
+	assert.equal(top.model.id, "frontier-1", "nothing above frontier to escalate to");
+
+	const skipped = await vm.route(
+		{
+			reason: "continuation",
+			thinkingLevel: "xhigh",
+			messages: [{ role: "user", content: "fix it" }, ...stuck],
+			state: {
+				modelId: "eco-1",
+				providerId: "acme",
+				thinking: "low",
+				avoid: ["acme/standard-1"],
+				source: "local",
+			},
+		},
+		ctx,
+	);
+	assert.equal(skipped.model.id, "strong-1", "avoided tier is skipped, not reused");
+});
+
 test("continuation safety fallback re-routes when the current model was banned meanwhile, preserving avoid", async () => {
 	const { vm, handlers } = loadRouter();
 	const models: any[] = [

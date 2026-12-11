@@ -26,7 +26,8 @@
  * - selecting `auto` starts at thinking `low` by default (ceiling, raise it
  *   later with shift+tab);
  * - ONE discreet status line (`⚡ model · thinking · source`);
- * - one model switch per turn (prompt cache preserved);
+ * - one model switch per turn (prompt cache preserved), plus at most one
+ *   escalation to a stronger tier when a turn keeps failing (source `stuck`);
  * - compaction/summaries → the lightest model.
  *
  * Usage: pi -e ~/.pi/agent/extensions/auto-route.ts then /model → auto
@@ -61,6 +62,12 @@ const UNKNOWN_OUTPUT_COST = 1;
 
 /** Number of turn-local failures (`avoid` entries) after which the retry ladder drops the `strong` tier. */
 const DEGRADE_AFTER_FAILURES = 3;
+/** Consecutive failed tool results in one turn before the router escalates a tier. */
+const ESCALATE_AFTER_FAILURES = 3;
+/** Escalations allowed per turn: one hand-off, never a slow climb up the ladder. */
+const MAX_ESCALATIONS_PER_TURN = 1;
+/** Cheapest → most capable. Escalation walks this upward. */
+const TIER_LADDER: readonly TierName[] = ["eco", "standard", "strong", "frontier"];
 
 /**
  * ID/name patterns excluded up front:
@@ -107,6 +114,8 @@ interface RouteState {
 	avoid: string[];
 	/** Where the tier decision came from: "local" or the classifier's key. */
 	source?: string;
+	/** Escalations already spent in this turn, so a stuck turn cannot bounce. */
+	escalations?: number;
 }
 
 function modelKey(m: { provider: string; id: string }): string {
@@ -791,6 +800,47 @@ function editedThisTurn(messages: readonly Message[]): boolean {
 }
 
 /**
+ * Failed tool results trailing the turn. Assistant messages (its tool calls) are
+ * transparent; any successful tool result or the user message ends the run, so a
+ * single recovered step resets the count. Failing tests count too: the router
+ * cannot tell "expected red" from "stuck", which is why escalation is bounded
+ * and only fires after several consecutive failures.
+ */
+function trailingToolFailures(messages: readonly Message[]): number {
+	const lastUser = messages.findLastIndex((m) => m.role === "user");
+	let failures = 0;
+	for (let i = messages.length - 1; i > lastUser; i--) {
+		const m = messages[i];
+		if (m.role === "assistant") continue;
+		if (m.role !== "toolResult" || !m.isError) break;
+		failures++;
+	}
+	return failures;
+}
+
+/** One tier above the current model, skipping avoided models; undefined at the top. */
+function escalateTarget(
+	tiers: Record<TierName, Model<Api>>,
+	currentId: string,
+	avoid: string[],
+): Model<Api> | undefined {
+	const start = TIER_LADDER.findIndex((name) => tiers[name].id === currentId);
+	if (start < 0) return undefined;
+	for (const name of TIER_LADDER.slice(start + 1)) {
+		const model = tiers[name];
+		if (!avoid.includes(modelKey(model)) && !avoid.includes(model.provider)) return model;
+	}
+	return undefined;
+}
+
+/** One thinking step up, still bounded by the user's selected ceiling. */
+function raiseThinking(level: Thinking, cap: Thinking): Thinking {
+	const index = THINKING_ORDER.indexOf(level);
+	if (index < 0) return capThinking(level, cap);
+	return capThinking(THINKING_ORDER[Math.min(index + 1, THINKING_ORDER.length - 1)], cap);
+}
+
+/**
  * Shared entry point for a new turn and for the safety fallback of a
  * continuation (current model banned/missing): decide the tier of the current
  * message — ONE classifier call when a classifier is available, the local
@@ -948,6 +998,29 @@ export default function (pi: ExtensionAPI) {
 			// CONTINUATION (same turn, after tool calls)
 			if (request.reason === "continuation" && prevState) {
 				const { avoid } = prevState;
+
+				// STUCK: several failed tool results in a row → one bounded hand-off to a
+				// stronger tier. The conversation is kept intact; only the model changes.
+				// Checked before the post-edit downgrade so a turn that has gone wrong
+				// after an edit escalates instead of sinking to eco.
+				const escalations = prevState.escalations ?? 0;
+				if (
+					escalations < MAX_ESCALATIONS_PER_TURN &&
+					trailingToolFailures(request.messages) >= ESCALATE_AFTER_FAILURES
+				) {
+					const target = escalateTarget(buildTiers(ctx, avoid), prevState.modelId, avoid);
+					if (target) {
+						const th = raiseThinking(prevState.thinking, userCap);
+						return toRoute(pi, ctx, target, th, "stuck", {
+							...prevState,
+							modelId: target.id,
+							providerId: target.provider,
+							thinking: th,
+							source: "stuck",
+							escalations: escalations + 1,
+						});
+					}
+				}
 
 				// First successful edit/write of the turn → switch to the eco tier for
 				// the rest of the turn (editedThisTurn stays true: toolResults accumulate).
