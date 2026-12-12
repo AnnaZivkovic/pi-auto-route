@@ -314,6 +314,19 @@ test("selecting auto sets thinking to low by default", async () => {
 	assert.deepEqual(setThinkingCalls, ["low"], "outside auto, no thinking override");
 });
 
+test("a session resumed with thinking off is raised back to low", async () => {
+	const { handlers, setThinkingCalls } = loadRouter();
+
+	await handlers.session_start[0]({}, { model: { provider: "auto", id: "auto" }, thinkingLevel: "off" });
+	assert.deepEqual(setThinkingCalls, ["low"], "auto never stays at off after a resume");
+
+	await handlers.session_start[0]({}, { model: { provider: "auto", id: "auto" }, thinkingLevel: "high" });
+	assert.deepEqual(setThinkingCalls, ["low"], "a level the user raised is kept");
+
+	await handlers.session_start[0]({}, { model: { provider: "google", id: "gemini-4-argon" }, thinkingLevel: "off" });
+	assert.deepEqual(setThinkingCalls, ["low"], "outside auto, no thinking override");
+});
+
 test("retry after a quota 429: the whole provider is avoided, the router switches", async () => {
 	const { vm, handlers } = loadRouter();
 	const models: any[] = [

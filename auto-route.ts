@@ -925,9 +925,15 @@ export default function (pi: ExtensionAPI) {
 
 	// Selecting `auto` starts at thinking `low` by default (ceiling, raise it
 	// with shift+tab). `model_select` only fires on a user selection: pi never
-	// emits it at startup or when restoring a session.
+	// emits it at startup or when restoring a session, so a session resumed
+	// with `off` recorded would cap every tier to `off` forever.
 	pi.on("model_select", (event) => {
 		if (event.model.provider === "auto" && event.model.id === "auto") {
+			pi.setThinkingLevel("low");
+		}
+	});
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.model?.provider === "auto" && ctx.model?.id === "auto" && ctx.thinkingLevel === "off") {
 			pi.setThinkingLevel("low");
 		}
 	});
