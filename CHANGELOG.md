@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.2
+
+- A session whose recorded thinking level is `off` no longer caps every routed request to `off`. pi records `off` on resume or after a switch to a model without reasoning metadata, and a routed switch never emits `model_select`, so nothing raised it back: `auto` then silently ran every tier without thinking. `off` is now read as "no ceiling"; a real ceiling (`low`..`xhigh`) still applies, and `session_start` still raises a resumed `off` to `low` so the status line matches.
+
 ## 1.6.0
 
 - The local add-on is no longer named after a particular model: directory `inkling/` → `local-model/`, router `inkling-auto-router.ts` → `local-model-router.ts`, scripts `start/stop-local-server.sh`, test `local-model.test.ts`. The Qwen setup stays as the documented example, not the identity of the add-on.

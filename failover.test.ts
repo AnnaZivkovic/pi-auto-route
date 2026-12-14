@@ -327,6 +327,18 @@ test("a session resumed with thinking off is raised back to low", async () => {
 	assert.deepEqual(setThinkingCalls, ["low"], "outside auto, no thinking override");
 });
 
+test("a session stuck at thinking off still gets thinking from the tiers", async () => {
+	const { vm } = loadRouter();
+	const models: any[] = [
+		{ provider: "acme", id: "eco-1", name: "Eco 1", reasoning: true, cost: { input: 0.5, output: 2 }, contextWindow: 200000 },
+	];
+	const r = await vm.route(
+		{ reason: "turn", thinkingLevel: "off", messages: [{ role: "user", content: "hi" }] },
+		makeCtx(models),
+	);
+	assert.notEqual(r.thinkingLevel, "off", "a recorded off must not disable routed thinking");
+});
+
 test("retry after a quota 429: the whole provider is avoided, the router switches", async () => {
 	const { vm, handlers } = loadRouter();
 	const models: any[] = [

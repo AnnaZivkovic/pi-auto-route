@@ -946,7 +946,10 @@ export default function (pi: ExtensionAPI) {
 		contextWindow: 200_000,
 		maxTokens: 64_000,
 		async route(request, ctx) {
-			const userCap = request.thinkingLevel;
+			// `off` is not a ceiling here: pi records `off` when a session resumes or
+			// when the selected model has no reasoning metadata, and a routed switch
+			// never emits `model_select`, so nothing would ever raise it again.
+			const userCap: Thinking = request.thinkingLevel === "off" ? "xhigh" : request.thinkingLevel;
 
 			// Compaction/summaries outside the agent loop: no session state.
 			if (request.reason === "direct") {
